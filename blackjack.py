@@ -24,11 +24,6 @@ class Card:
     def __str__(self):
         return f"{self.face}{self.suit}"
 
-    def __eq__(self, other):
-        if not isinstance(other, Card):
-            return False
-        return self.face == other.face and self.suit == other.suit
-
 
 class Deck:
     def __init__(self):
@@ -46,14 +41,35 @@ class Shoe:
         if num_decks <= 0:
             raise ValueError('num_decks must be positive')
         self.cards = []
+        self.running_count = 0
+        self.visible_count = 0
         for _ in range(num_decks):
             self.cards.extend(Deck().cards)
+        self.total_cards = len(self.cards)
         random.shuffle(self.cards)
+
+    @staticmethod
+    def count_value(card):
+        if (card.value >= 10 or card.face == 'A'):
+            return -1
+        elif (card.value <= 6 and card.face != 'A'):
+            return 1
+        return 0
 
     def draw_card(self):
         if not self.cards:
             raise IndexError('Shoe is empty')
-        return self.cards.pop()
+        card = self.cards.pop()
+        self.running_count += Shoe.count_value(card)
+        return card
+
+    def reveal_card(self, card):
+        self.visible_count += Shoe.count_value(card)
+
+    def remaining_fraction(self):
+        if not self.total_cards:
+            return 0.0
+        return len(self.cards) / self.total_cards
 
     def __str__(self):
         return " ".join(str(card) for card in self.cards)
@@ -156,16 +172,17 @@ class Player:
 
 
 class Dealer(Player, metaclass=Singleton):
-    def deal_card(self, shoe):
-        return shoe.draw_card()
+    def deal_card(self, shoe, hole_card=False):
+        card = shoe.draw_card()
+        if not hole_card:
+            shoe.reveal_card(card)
+        return card
 
-    def deal_hand(self, shoe):
+    def deal_hand(self, shoe, hole_card=False):
         hand = Hand()
-        hand.add_card(shoe.draw_card())
-        hand.add_card(shoe.draw_card())
+        hand.add_card(self.deal_card(shoe, hole_card))
+        hand.add_card(self.deal_card(shoe))
         return hand
-
-
 
 
 MAX_HANDS = 4  # original hand + up to 3 splits
@@ -173,6 +190,7 @@ MAX_HANDS = 4  # original hand + up to 3 splits
 CARD_WIDTH = 7
 CARD_HEIGHT = 5
 HAND_BLOCK_HEIGHT = CARD_HEIGHT + 1  # one label line + the card art
+PROGRESS_BAR_WIDTH = 20
 
 
 def card_lines(card):
@@ -233,6 +251,12 @@ def render_hand_art(cards):
     return combine_cards(line_sets, gap="")
 
 
+def render_progress_bar(fraction, width=PROGRESS_BAR_WIDTH):
+    fraction = max(0.0, min(1.0, fraction))
+    filled = round(fraction * width)
+    return "[" + "█" * filled + "░" * (width - filled) + "]"
+
+
 class GameUI:
     """Wraps a curses window with fixed regions so the display updates in
     place instead of scrolling: bankroll/settings stay pinned at the top,
@@ -241,8 +265,10 @@ class GameUI:
     ROW_TITLE = 0
     ROW_BANKROLL = 2
     ROW_DAS = 3
-    ROW_DEALER_LABEL = 5
-    ROW_DEALER_CARDS = 6  # occupies CARD_HEIGHT lines
+    ROW_COUNT = 4
+    ROW_SHOE = 5
+    ROW_DEALER_LABEL = 7
+    ROW_DEALER_CARDS = 8  # occupies CARD_HEIGHT lines
     ROW_PLAYER_LABEL = ROW_DEALER_CARDS + CARD_HEIGHT + 1
     ROW_PLAYER_HANDS = ROW_PLAYER_LABEL + 1  # occupies HAND_BLOCK_HEIGHT lines (hands sit side by side)
     ROW_MESSAGE = ROW_PLAYER_HANDS + HAND_BLOCK_HEIGHT + 1  # occupies MAX_HANDS+1 lines
@@ -256,6 +282,8 @@ class GameUI:
     def __init__(self, stdscr):
         self.stdscr = stdscr
         self.stdscr.clear()
+        self.count_visible = True
+        self._last_count = 0
         self._write(self.ROW_TITLE, 0, "BLACKJACK", curses.A_BOLD)
         self._write(self.ROW_DEALER_LABEL, 0, "Dealer:", curses.A_UNDERLINE)
         self._write(self.ROW_PLAYER_LABEL, 0, "Your hand(s):", curses.A_UNDERLINE)
@@ -274,6 +302,29 @@ class GameUI:
         self._write(self.ROW_DAS, 0, f"Double After Split (DAS): {'On' if enabled else 'Off'}")
         self.stdscr.refresh()
 
+    def set_count(self, count):
+        self._last_count = count
+        if self.count_visible:
+            self._write(self.ROW_COUNT, 0, f"Count: {count:+d}")
+        else:
+            self._write(self.ROW_COUNT, 0, "Count: hidden (press 'c' to show)")
+        self.stdscr.refresh()
+
+    def toggle_count(self):
+        self.count_visible = not self.count_visible
+        self.set_count(self._last_count)
+
+    def set_shoe_progress(self, shoe):
+        bar = render_progress_bar(shoe.remaining_fraction())
+        self._write(self.ROW_SHOE, 0, f"Shoe: {bar}")
+        self.stdscr.refresh()
+
+    def update_shoe_display(self, shoe):
+        """Refreshes both the visible count and the shoe progress bar together,
+        since both change whenever cards are drawn/revealed."""
+        self.set_count(shoe.visible_count)
+        self.set_shoe_progress(shoe)
+
     def show_dealer(self, cards, hide_first=False):
         if hide_first:
             line_sets = [card_back_lines()] + [card_lines(c) for c in cards[1:]]
@@ -285,6 +336,12 @@ class GameUI:
         self.stdscr.refresh()
 
     def show_player_hands(self, hands, active_index=None):
+        if not hands:
+            for j in range(HAND_BLOCK_HEIGHT):
+                self._write(self.ROW_PLAYER_HANDS + j, 0, "")
+            self.stdscr.refresh()
+            return
+
         multiple = len(hands) > 1
         x = 0
         for i, hand in enumerate(hands):
@@ -342,7 +399,10 @@ def get_das_setting(ui):
 
 def get_bet(ui, player):
     while True:
-        raw = ui.prompt("Place bet:")
+        raw = ui.prompt("Place bet (or 'c' to toggle count):")
+        if raw.lower() == 'c':
+            ui.toggle_count()
+            continue
         try:
             amount = float(raw)
         except ValueError:
@@ -366,10 +426,13 @@ def get_action(ui, can_double, can_split):
     if can_split:
         prompt += ", s(P)lit"
         valid.append('p')
-    prompt += ":"
+    prompt += ", (C) toggle count:"
 
     while True:
         action = ui.prompt(prompt).lower()
+        if action == 'c':
+            ui.toggle_count()
+            continue
         if action in valid:
             ui.clear_message()
             return action
@@ -400,16 +463,19 @@ def play_hand_turn(ui, player, dealer, shoe, hand_index, das_allowed):
         if action == 'p':
             player.split(hand_index, shoe)
             ui.set_bankroll(player.bankroll)
+            ui.update_shoe_display(shoe)
             return True
 
         if action == 'd':
             player.double(hand_index, dealer.deal_card(shoe))
+            ui.update_shoe_display(shoe)
             ui.set_bankroll(player.bankroll)
             ui.show_player_hands(player.hands, active_index=hand_index)
             return False
 
         if action == 'h':
             player.hit(hand_index, dealer.deal_card(shoe))
+            ui.update_shoe_display(shoe)
             ui.show_player_hands(player.hands, active_index=hand_index)
             if hand.is_busted() or hand.value == 21:
                 return False
@@ -430,10 +496,12 @@ def player_turn(ui, player, dealer, shoe, das_allowed):
 
 def dealer_turn(ui, dealer, shoe):
     hand = dealer.hands[0]
+    shoe.reveal_card(hand.cards[0])
     ui.show_dealer(hand.cards)
     while hand.value < 17:
         dealer.hit(0, dealer.deal_card(shoe))
         ui.show_dealer(hand.cards)
+    ui.update_shoe_display(shoe)
 
 
 def resolve_hand(player_hand, dealer_hand):
@@ -464,11 +532,14 @@ def play_round(ui, player, dealer, shoe, das_allowed):
     ui.clear_message()
     player.hands = []
     dealer.hands = []
+    ui.show_dealer([])
+    ui.show_player_hands([])
 
     bet_amt = get_bet(ui, player)
 
-    dealer.hands.append(dealer.deal_hand(shoe))
+    dealer.hands.append(dealer.deal_hand(shoe, hole_card=True))
     player.hands.append(dealer.deal_hand(shoe))
+    ui.update_shoe_display(shoe)
     player.bet(0, bet_amt)
     ui.set_bankroll(player.bankroll)
 
@@ -478,6 +549,8 @@ def play_round(ui, player, dealer, shoe, das_allowed):
     # Dealer natural blackjack
     if dealer_hand.is_blackjack():
         ui.show_dealer(dealer_hand.cards)
+        shoe.reveal_card(dealer_hand.cards[0])
+        ui.update_shoe_display(shoe)
         ui.show_player_hands([player_hand])
         if player_hand.is_blackjack():
             ui.show_message("Both have blackjack. Push")
@@ -485,13 +558,14 @@ def play_round(ui, player, dealer, shoe, das_allowed):
         else:
             ui.show_message(f"Dealer blackjack! You lose {player_hand.bet_amt}")
         ui.set_bankroll(player.bankroll)
+
         ui.prompt("Press Enter to continue...")
         return
 
     ui.show_dealer(dealer_hand.cards, hide_first=True)
     ui.show_player_hands([player_hand])
 
-    # Player natural blackjack
+    # Player natural blackjack - dealer doesn't reveal hole card
     if player_hand.is_blackjack():
         winnings = player_hand.bet_amt * 2.5
         ui.show_message(f"Blackjack! You win {winnings}!")
@@ -525,14 +599,18 @@ def main(stdscr):
 
     dealer = Dealer()
     shoe = Shoe(6)
+    ui.update_shoe_display(shoe)
 
     das_allowed = get_das_setting(ui)
     ui.set_das(das_allowed)
 
     while player.bankroll > 0:
-        if len(shoe.cards) < 20:
+        if len(shoe.cards) < shoe.total_cards / 2:  # new shoe once less than half remains
+            ui.show_message("New shoe.")
             shoe = Shoe(6)
+            ui.update_shoe_display(shoe)
         play_round(ui, player, dealer, shoe, das_allowed)
+        ui.update_shoe_display(shoe)
 
     ui.show_message("You're out of money. Game over! Press Enter to exit.")
     ui.prompt("")
